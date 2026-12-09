@@ -160,3 +160,47 @@ the choice stays deliberate.
 `pytest` and `httpx` (required by `TestClient`), with the production set included
 by reference via `-r requirements.txt` so the pins have one home. Render installs
 `requirements.txt` only, so no test machinery ships to production.
+
+## P1 deployment
+
+### Deployed at the end of P1, not after story 5
+The spec's build order said deploy after story 5. The backend went up at the end
+of P1 instead, before any feature depended on it. Earlier is strictly safer: the
+deploy path — root directory, Python version, host and port binding, environment
+variables — is the least predictable part of a free-tier build, and finding a
+problem there while the only route is `/health` costs minutes rather than a
+debugging session tangled up with new feature code.
+
+### Render root directory is `backend/`
+The repository holds `backend/` alongside root-level `migrations/`, `README.md`,
+`SPEC.md` and `DECISIONS.md`, so Render's root directory is set to `backend/` and
+its build and start commands need no `cd`. Consequence to remember: every local
+command runs from `backend/` too, and `requirements.txt` paths in documentation
+are relative to it.
+
+### Start command binds `0.0.0.0` and uses `$PORT`
+`uvicorn app.main:app --host 0.0.0.0 --port $PORT`. Uvicorn's default host is
+localhost, which Render's proxy cannot reach, and the port is injected per
+deploy so hardcoding it would break on the next one.
+
+### `PYTHON_VERSION` pinned to 3.12.7 on Render
+The same version used locally. `requirements.txt` pins direct dependencies only
+and lets the resolver choose transitive versions per platform, so matching the
+interpreter is what keeps local and deployed resolution comparable. It also
+avoids Render silently moving to a newer default Python between deploys.
+
+### Singapore region, accepted cross-region hop
+Render in Singapore, Supabase in Tokyo. Every database round trip crosses that
+distance. Immaterial for a few queries per request; recorded so a future latency
+question has an answer that is not a code hunt.
+
+### `GEMINI_MODEL` deferred to P3, not P2
+Earlier notes said P2. Corrected: P2 is authentication and CRUD, and the Gemini
+client first exists in P3, which is where the model constant belongs.
+
+### Re-running `001_schema.sql` fails, as designed
+Observed in practice: a second run returns `ERROR: 42P07: relation
+"applications" already exists`. That is the intended behaviour of plain
+`CREATE TABLE` over `IF NOT EXISTS` — a loud failure meaning the schema is
+already applied, rather than a silent skip that would hide a changed definition.
+Documented in the README so it is not mistaken for a broken setup.

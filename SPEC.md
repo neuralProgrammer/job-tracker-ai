@@ -1,6 +1,6 @@
 # Job Tracker with AI Copilot — Spec
 
-**Status:** P0 complete. Scope frozen.
+**Status:** P1 complete — schema and RLS applied, backend skeleton and `/health` deployed live at `https://job-tracker-ai-7bb7.onrender.com`. Scope frozen.
 **Stack:** FastAPI · Supabase (Postgres + Auth) · Gemini Flash Lite · Expo/React Native web · Render
 **Budget:** ~1.5 days, free tiers only.
 
@@ -22,7 +22,7 @@ One actor: a job seeker tracking their own applications. No teams, no sharing, n
 | 8 | I can see when I last touched an application, so stale ones are visible | Should |
 | 9 | I see a clear message when the AI is unavailable or I have hit my daily limit | Must |
 
-Build order is story order. **Deploy to Render after story 5**, so the worst case is a working deployed CRUD tracker rather than a broken URL.
+Build order is story order. The original plan was to deploy after story 5; in practice the backend was **deployed at the end of P1**, before any feature depended on it. Earlier is strictly safer: the deploy path is the least predictable part of a free-tier build, and it is now known to work. The reasoning behind the original instruction still holds for everything after — ship in story order so the worst case is a working deployed tracker rather than a broken URL.
 
 ### Design rules that follow from the stories
 
@@ -134,6 +134,10 @@ Every endpoint below requires `Authorization: Bearer <jwt>` except `/health`.
 
 ### Token verification
 
+**Verified 2026-12-10.** `GET https://<project-ref>.supabase.co/auth/v1/.well-known/jwks.json` returns a `keys` array holding a single EC key on curve P-256, with `"alg":"ES256"`, `"use":"sig"` and `"key_ops":["verify"]`. Asymmetric signing is confirmed, so everything below holds and there is no shared secret to verify against.
+
+Worth re-checking after any signing-key rotation. Exactly one key is published today, which means the unknown-`kid` path described in section 5 is reasoned about rather than observed.
+
 This project is on Supabase's **asymmetric JWT signing keys** system, which issues **ES256** tokens. There is no shared secret to verify against — the JWKS endpoint only serves keys when a project uses asymmetric signing, and ours does. Tokens are therefore verified **locally against the project's JWKS** at `https://<project-ref>.supabase.co/auth/v1/.well-known/jwks.json`.
 
 Verification rules, all enforced:
@@ -159,9 +163,9 @@ Verification rules, all enforced:
 
 Deliberately absent from `Settings`: **no `SUPABASE_JWT_SECRET`** (asymmetric signing means there is nothing to hold) and **no Supabase secret key** (RLS is enforced via the caller's forwarded JWT, so the backend never needs to bypass it). `Settings` models no field for either, so no code path can read them even when the variables are present in the environment — the absence is enforced, not merely intended.
 
-`GEMINI_MODEL` is also absent. Per section 6 the project commits to Flash Lite only, so the model identifier is a property of the design rather than per-deployment configuration, and it lives as a constant in the Gemini client module introduced in P2 — alongside `ES256` and the `authenticated` audience, for the same reason. Pinning it in code also means a misconfigured environment cannot silently point the app at a 20-requests-per-day model and exhaust the quota.
+`GEMINI_MODEL` is also absent. Per section 6 the project commits to Flash Lite only, so the model identifier is a property of the design rather than per-deployment configuration, and it lives as a constant in the Gemini client module introduced in P3, when the copilot is built — alongside `ES256` and the `authenticated` audience, for the same reason. Pinning it in code also means a misconfigured environment cannot silently point the app at a 20-requests-per-day model and exhaust the quota.
 
-**Open item.** `SUPABASE_SECRET_KEY` currently exists in the development environment. The backend cannot read it, but the stronger claim — that these secrets cannot leak because we do not hold them — requires it to be absent from `.env`, `.env.example` and the Render environment as well. A key that sits unused in an environment is still a key that can leak, and nothing in the planned build needs it: tenancy comes from the forwarded JWT, and migrations are applied through the dashboard.
+**Resolved 2026-12-10.** No Supabase secret key exists in `.env`, `.env.example` or the Render environment, and `Settings` models no field for one — so there is no code path that could read it and no copy of it to leak. Two secrets we do not possess are two secrets that cannot leak. Nothing in the build needs it: tenancy comes from the caller's forwarded JWT, and migrations are applied through the dashboard.
 
 `ES256` and the `authenticated` audience are constants in code rather than environment variables — they are properties of the project's design, not per-deployment configuration, and an env var that is never varied is just a less readable constant.
 
@@ -181,7 +185,7 @@ Deliberately absent from `Settings`: **no `SUPABASE_JWT_SECRET`** (asymmetric si
 Notes:
 
 - `PATCH`, not `PUT`, and no separate `/status` endpoint — a status change is a partial update, and without a history table a dedicated endpoint would be ceremony.
-- `/health` is load-bearing. Render free sleeps after 15 idle minutes and a cold start runs 30–50s; the frontend fires `/health` on load and shows a waking state. No self-pinging timer — that abuses the free tier.
+- `/health` is load-bearing. Render free sleeps after 15 idle minutes and a cold start runs 30–50s; the frontend fires `/health` on load and shows a waking state. No self-pinging timer — that abuses the free tier. Returns `{"status":"ok","service":"job-tracker-api","version":"0.1.0"}`, where `version` comes from the same constant passed to `FastAPI(version=...)` so the two cannot drift. **Liveness only** — no database, Gemini or JWKS call, because the response time is the signal the UI reads and a dependency check would both inflate it and report "down" for a paused Supabase project that the tracker could otherwise survive. `HEAD` returns 405; only `GET` is supported, since nothing in the design probes with `HEAD`.
 - `/api/ai/usage` exists so the UI shows remaining calls *before* the user types, turning "the AI is broken" into "you have used your 20 questions today."
 - Deliberately unpaginated: a job seeker has tens of rows, and the `(user_id, status)` index covers the access pattern.
 
@@ -230,6 +234,8 @@ Notes:
 - **No backups.** No irreplaceable data; schema lives in the repo.
 - **Ephemeral disk.** Nothing is written to disk.
 - **No monitoring, single region, no general rate limiting.** Correct for an assignment, wrong for production — the distinction is deliberate, not an oversight.
+- **Cross-region hop.** Render runs in Singapore, Supabase in Tokyo, so every database round trip crosses that distance. Immaterial at a handful of queries per request; recorded so latency is not mistaken for an application fault.
+- **Cold start is user-visible.** Render free sleeps after 15 idle minutes and takes 30–50s to wake. Mitigated in the UI by `/health` and story 9's waking state, not engineered away — a keep-alive timer would abuse the free tier.
 - **Unknown-`kid` JWKS fetch amplification.** A known weakness in PyJWT's JWKS client: unknown key IDs can drive repeated outbound fetches, with CVEs filed through 2026 for incomplete fixes. Mitigation here is to pin a current PyJWT (>= 2.15.x, which adds a refetch cooldown) and accept the residual risk. A negative cache of recently rejected `kid` values would close it properly and is out of scope at this timescale.
 
 ### Testing
