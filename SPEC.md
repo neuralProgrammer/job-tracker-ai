@@ -35,7 +35,7 @@ Build order is story order. **Deploy to Render after story 5**, so the worst cas
 
 ## 2. Data model
 
-Four tables. RLS enabled on all three app tables with `auth.uid() = user_id`, and `user_id` defaults to `auth.uid()` on insert so a client cannot claim another user's ID.
+Three tables, all in `public`. RLS enabled on all three with `auth.uid() = user_id`, and `user_id` defaults to `auth.uid()` on insert so a client cannot claim another user's ID. Users themselves live in Supabase's `auth.users`, which we reference but do not create.
 
 FastAPI **forwards the caller's JWT** to Supabase rather than using the service-role key, so Postgres enforces tenancy. A forgotten `WHERE` clause returns zero rows instead of another user's data.
 
@@ -62,21 +62,67 @@ The flattened columns are truth; `extracted` is the receipt. Business logic neve
 
 ### `ai_calls`
 
-`id` · `user_id` · `kind` (`'extract'` | `'ask'`) · `prompt_chars` int · `ok` boolean · `error` text · `created_at` timestamptz
+`id` · `user_id` · `kind` (`'extract'` | `'ask'`, CHECK-constrained) · `prompt_chars` int · `ok` boolean · `error` text · `created_at` timestamptz
 
 Does double duty. Counting today's rows for a user **is** the rate limiter — no separate counter, no upsert race. Also the debugging surface when a reviewer says the AI did not work. Stores `prompt_chars`, not the prompt, to keep user text in one place only.
+
+Append-only, so no `updated_at`.
 
 ### `conversations`
 
 `id` · `user_id` · `question` text · `answer` text · `created_at` timestamptz
 
-Copilot history. Lets a reviewer read past answers without spending quota.
+Copilot history. Lets a reviewer read past answers without spending quota. Append-only, so no `updated_at`.
 
 ### Indexes
 
 Exactly two, matching the only two access patterns: `applications(user_id, status)` and `ai_calls(user_id, created_at desc)`.
 
+`conversations` is deliberately unindexed — the primary key does not help a `user_id` filter, so listing history is a sequential scan, which at tens of rows is cheaper than maintaining an index.
+
 No `profiles` table — `auth.users` already holds the email and there are no profile fields.
+
+### Privileges and policies
+
+Applied in `002_rls.sql`, which **revokes the platform's automatic grants before issuing its own** rather than assuming a clean slate.
+
+| Table | `anon` | `authenticated` |
+|---|---|---|
+| `applications` | — | SELECT, INSERT, UPDATE, DELETE |
+| `ai_calls` | — | SELECT, INSERT |
+| `conversations` | — | SELECT, INSERT |
+
+`anon` holds nothing: every endpoint except `/health` requires a JWT, and `/health` touches no table. Sign-up and login live in the `auth` schema.
+
+`ai_calls` withholds UPDATE and DELETE because **that table is the rate limiter**. DELETE would let a user clear today's rows and reset their own daily quota; UPDATE would let them flip `ok` or `kind` and corrupt the count. The cap in story 9 is enforceable only because those privileges are absent.
+
+**`TRUNCATE` is never granted.** It is not subject to row-level security — policies apply per row, and TRUNCATE has no per-row step for them to filter — so one logged-in user could wipe every user's rows, straight past the only tenancy boundary this product has. `DELETE ... WHERE` is the policy-filtered, per-row equivalent and is all the API needs.
+
+**`REFERENCES` is never granted.** Foreign-key validation also bypasses RLS, because integrity checks run as a system-level check rather than as a user query. A role that can point an FK at these tables can therefore test whether a given `id` exists with no SELECT privilege and no policy consulted, and can block another user's row from being deleted by referencing it. Neither is exploitable today, since `authenticated` lacks `CREATE` on schema `public` — which is the point: privilege with no purpose, that would go live the moment that changed. `TRIGGER` is withheld on the same grounds.
+
+Policies are **per operation** (eight in total), not one `FOR ALL` per table, and each is scoped `TO authenticated` rather than left at the default of `PUBLIC`. A `FOR ALL` policy would already permit any operation whose privilege later appeared, and this project has been observed granting privileges nobody asked for; per-operation policies mean a stray grant is not sufficient on its own. The UPDATE policy carries both `USING` and `WITH CHECK`, and the second half is what rejects reassigning a row to another `user_id`.
+
+`service_role` is left untouched: the backend holds no service-role key, that role bypasses RLS by design, and the platform may rely on it internally.
+
+Verified after applying: eight grant rows (all `authenticated`, no `anon`, no TRUNCATE or REFERENCES), eight policies, and a two-user behavioural test using `set local role authenticated` with `request.jwt.claims` — each user sees only their own rows, a cross-user `user_id` reassignment is rejected by `WITH CHECK`, `delete from ai_calls` is denied at the privilege layer, `anon` is refused outright, and the `updated_at` trigger fires on update. That test exercises policies and grants only; it proves nothing about our own JWT verification, which is tested separately.
+
+### Migrations
+
+Numbered `.sql` files in `migrations/`, applied in order by pasting into the Supabase SQL editor. No CLI and no `psql`, so there is no connection secret to hold; the trade-off is that the database keeps no record of which migrations have run.
+
+Plain `CREATE TABLE` rather than `IF NOT EXISTS`: a second run fails loudly, which is information. `IF NOT EXISTS` would silently skip a changed definition and leave us believing a migration applied when it did not. Trigger functions use `CREATE OR REPLACE`; policies, which have no `CREATE OR REPLACE` form, are preceded by `DROP POLICY IF EXISTS`.
+
+Structure and access control are separate files: `001_schema.sql` (tables, trigger, indexes) and `002_rls.sql` (RLS, revokes, grants, policies).
+
+The reason first given for this split — that the project had *"grant access to new tables"* switched **off**, so new tables would carry no privileges — **was wrong**. Verifying it after applying 001 is what caught it: `anon` and `authenticated` had been granted privileges on all three tables automatically.
+
+The split is still safe, for a different reason. RLS auto-enable is on for this project, so all three tables came out of 001 with row security **enabled and zero policies** — and RLS with no policies denies every row to every non-superuser role regardless of its table privileges. The gap between the two migrations was closed by RLS, not by an absence of grants.
+
+Two gates exist, table privileges and row policies, and they are independent. The one actually holding was established by querying it rather than by assuming. `002_rls.sql` therefore **revokes the platform's automatic grants before issuing its own**, instead of assuming a clean slate.
+
+Because `user_id` defaults to `auth.uid()`, inserts from a connection with no JWT (the SQL editor, `psql`) fail the `NOT NULL`. Seed and test data is therefore created through the API, not through SQL.
+
+`gen_random_uuid()` is core Postgres since 13, so no `CREATE EXTENSION` is required.
 
 ---
 
@@ -107,10 +153,15 @@ Verification rules, all enforced:
 | Variable | Purpose |
 |---|---|
 | `SUPABASE_URL` | Project URL. Issuer and JWKS URL are derived from it, so there is one source of truth. |
-| `SUPABASE_ANON_KEY` | Publishable key used to build a per-request client that carries the caller's JWT. |
+| `SUPABASE_PUBLISHABLE_KEY` | Publishable key (formerly called "anon") used to build a per-request client that carries the caller's JWT. Named to match the variable that already exists in the environment. |
 | `GEMINI_API_KEY` | Flash Lite. |
+| `ALLOWED_ORIGINS` | Comma-separated browser origins permitted to call the API. A fourth variable beyond the three above: the deployed frontend URL is unknown until the story-5 deploy and differs per environment, so hardcoding it would mean editing code at deploy time. Typed as a string and split in code — pydantic-settings parses a `list[str]` field from the environment as JSON, which would force `'["a","b"]'` into the env file. |
 
-Deliberately absent: **no `SUPABASE_JWT_SECRET`** (asymmetric signing means there is nothing to hold) and **no service-role key** (RLS is enforced via the caller's JWT, so the backend never needs to bypass it). Two secrets we do not possess are two secrets that cannot leak.
+Deliberately absent from `Settings`: **no `SUPABASE_JWT_SECRET`** (asymmetric signing means there is nothing to hold) and **no Supabase secret key** (RLS is enforced via the caller's forwarded JWT, so the backend never needs to bypass it). `Settings` models no field for either, so no code path can read them even when the variables are present in the environment — the absence is enforced, not merely intended.
+
+`GEMINI_MODEL` is also absent. Per section 6 the project commits to Flash Lite only, so the model identifier is a property of the design rather than per-deployment configuration, and it lives as a constant in the Gemini client module introduced in P2 — alongside `ES256` and the `authenticated` audience, for the same reason. Pinning it in code also means a misconfigured environment cannot silently point the app at a 20-requests-per-day model and exhaust the quota.
+
+**Open item.** `SUPABASE_SECRET_KEY` currently exists in the development environment. The backend cannot read it, but the stronger claim — that these secrets cannot leak because we do not hold them — requires it to be absent from `.env`, `.env.example` and the Render environment as well. A key that sits unused in an environment is still a key that can leak, and nothing in the planned build needs it: tenancy comes from the forwarded JWT, and migrations are applied through the dashboard.
 
 `ES256` and the `authenticated` audience are constants in code rather than environment variables — they are properties of the project's design, not per-deployment configuration, and an env var that is never varied is just a less readable constant.
 

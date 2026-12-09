@@ -1,0 +1,11 @@
+# Direct dependencies only, pinned exactly so Render installs what was tested.
+# Transitive versions (starlette, python-dotenv, annotated-types ...) are left
+# to the resolver: pinning the full freeze would be more reproducible but turns
+# every upgrade into a manual merge, which is the wrong trade for this project.
+#
+# Regenerate pins from a working local install:  pip freeze
+# P2 adds PyJWT (>= 2.15.x, see spec section 5) and the Supabase client.
+fastapi==0.166.0
+pydantic==2.14.4
+pydantic-settings==2.16.4
+uvicorn[standard]==0.56.0

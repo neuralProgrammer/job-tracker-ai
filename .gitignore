@@ -227,3 +227,5 @@ node_modules/
 dist/
 .env.*
 !.env.example
+# Local dependency snapshot
+backend/requirements-local.txt
