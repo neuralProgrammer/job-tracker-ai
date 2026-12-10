@@ -84,6 +84,32 @@ class Settings(BaseSettings):
         """
         return [origin.strip() for origin in self.allowed_origins.split(",") if origin.strip()]
 
+    @property
+    def jwt_issuer(self) -> str:
+        """The `iss` claim every Supabase access token for this project carries.
+
+        Derived from supabase_url rather than configured separately, so the
+        project identity has one source of truth and the two cannot drift. The
+        value was confirmed against a real login token before being pinned:
+        `<project url>/auth/v1`.
+
+        rstrip("/") is load-bearing. A SUPABASE_URL with a trailing slash would
+        otherwise produce ".../auth/v1" with a doubled separator, which matches
+        no token's issuer and would reject every request with a 401 that looks
+        like a signing problem rather than a typo in an env var.
+        """
+        return f"{self.supabase_url.rstrip('/')}/auth/v1"
+
+    @property
+    def jwks_url(self) -> str:
+        """Where this project publishes the public half of its signing keys.
+
+        Built from jwt_issuer, not from supabase_url again, so the issuer this
+        app validates against and the endpoint it fetches keys from are the same
+        host by construction.
+        """
+        return f"{self.jwt_issuer}/.well-known/jwks.json"
+
 
 @lru_cache
 def get_settings() -> Settings:

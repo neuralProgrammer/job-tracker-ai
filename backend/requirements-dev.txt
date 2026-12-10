@@ -10,6 +10,15 @@
 
 # Test runner.
 pytest==9.2.0
-# Required by fastapi.testclient.TestClient, which drives the app in-process
-# over ASGI rather than over a real socket.
-httpx==0.29.0
+# httpx is no longer pinned here. It moved to requirements.txt in P2 component
+# 2, because app/db.py uses it in production; TestClient still needs it and
+# still gets it, through the `-r requirements.txt` above. One pin, one home --
+# listing it in both files would be two pins free to drift apart.
+
+# `cryptography` already arrives as a transitive dependency of
+# pyjwt[crypto], so this pin installs nothing new. It is listed because the
+# auth tests import it DIRECTLY to generate a throwaway P-256 key pair and
+# mint ES256 tokens, which makes it a direct dependency of the test suite
+# rather than an incidental one. A transitive dependency that a test imports
+# by name is a pin waiting to be forgotten.
+cryptography==51.0.1

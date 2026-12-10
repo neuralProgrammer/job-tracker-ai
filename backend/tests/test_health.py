@@ -6,7 +6,11 @@ eighth -- a Render cold start answering within the 30 to 50 second wake window
 """
 
 import ipaddress
+import json
+import os
+import pathlib
 import socket
+import subprocess
 import sys
 import time
 
@@ -242,14 +246,101 @@ def test_network_guard_blocks_remote_but_allows_loopback(monkeypatch):
         listener.close()
 
 
-@pytest.mark.parametrize("module", ["supabase", "google", "jwt", "gotrue", "postgrest"])
-def test_no_dependency_clients_are_imported(module):
-    """Importing the app must not pull in a Supabase, Gemini or JWT client.
+@pytest.fixture(scope="module")
+def modules_imported_by_app() -> set[str]:
+    """Everything in sys.modules after importing app.main, and nothing else.
 
-    A smoke check, not a proof -- but it fails if someone wires a client into
-    application startup, which is the realistic regression.
+    Runs in a subprocess, which is the point. The original version of this
+    guard inspected THIS process's sys.modules, and that only worked while no
+    test imported a client library: pytest runs the whole suite in one
+    interpreter, so tests/test_auth.py importing PyJWT -- several modules
+    before this file, alphabetically -- was enough to defeat it. The assertion
+    would have had to be deleted to keep the suite green, which is the worst
+    outcome for a guard.
+
+    A clean interpreter measures what the guard was always about: what
+    importing the application COSTS, independent of what the test suite
+    happens to touch. That is stricter than before, not weaker.
+
+    The environment is passed explicitly rather than inherited so the result
+    cannot depend on which tests ran first, or on a developer's .env.
     """
-    assert module not in sys.modules
+    backend_dir = pathlib.Path(__file__).resolve().parent.parent
+    probe = "import app.main, json, sys; print(json.dumps(sorted(sys.modules)))"
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=backend_dir,
+        env={
+            **os.environ,
+            "SUPABASE_URL": "https://examplerefonly.supabase.co",
+            "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_fake_for_tests",
+            "GEMINI_API_KEY": "fake_gemini_key_for_tests",
+            "ALLOWED_ORIGINS": "http://localhost:8081",
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    return set(json.loads(result.stdout))
+
+
+@pytest.mark.parametrize("module", ["supabase", "google", "gotrue", "postgrest", "realtime"])
+def test_no_dependency_clients_are_imported(module, modules_imported_by_app):
+    """Importing the app must not pull in a Supabase or Gemini client.
+
+    `google` covers the Gemini client, which belongs to P3 and has no business
+    being imported before then. The Supabase entries are the realistic P2
+    regression: `supabase` reaches gotrue, postgrest, realtime, storage3 and
+    supafunc, and importing that tree at module scope would put all of it in
+    every cold start, on a free tier where cold start is user-visible.
+
+    `jwt` is deliberately NOT in this list, and this is the one thing the guard
+    gave up when it moved into a subprocess. PyJWT is now part of this
+    application: app/auth.py imports it, and from component 3 the routers
+    import app/auth.py, so `jwt` will legitimately appear here. Asserting its
+    absence would mean asserting that authentication is not wired up.
+    """
+    assert module not in modules_imported_by_app
+
+
+def test_app_import_builds_no_jwks_client():
+    """The companion to the above, for the dependency we DO import.
+
+    PyJWT being imported is fine; PyJWT reaching the network at import time is
+    not. app/auth.py builds its JWKS client lazily behind an lru_cache, so a
+    clean interpreter that has imported the application must have built zero of
+    them. If it had built one, a cold start would depend on Supabase being
+    reachable at that moment and a blip during a deploy would fail the deploy.
+
+    Asserted against the cache itself rather than by watching for a socket,
+    because that is the actual invariant and it stays true once component 3
+    wires the dependency into the routers. The import of app.auth below is the
+    test's own -- it is what makes the counter readable -- and happens after
+    app.main, so it cannot be what populated the cache.
+    """
+    backend_dir = pathlib.Path(__file__).resolve().parent.parent
+    probe = (
+        "import app.main;"
+        " import app.auth;"
+        " print(app.auth.get_jwks_client.cache_info().currsize)"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=backend_dir,
+        env={
+            **os.environ,
+            "SUPABASE_URL": "https://examplerefonly.supabase.co",
+            "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_fake_for_tests",
+            "GEMINI_API_KEY": "fake_gemini_key_for_tests",
+            "ALLOWED_ORIGINS": "http://localhost:8081",
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    assert result.stdout.strip() == "0"
 
 
 # --- 7. response time sanity check ----------------------------------------

@@ -4,8 +4,33 @@
 # every upgrade into a manual merge, which is the wrong trade for this project.
 #
 # Regenerate pins from a working local install:  pip freeze
-# P2 adds PyJWT (>= 2.15.x, see spec section 5) and the Supabase client.
 fastapi==0.166.0
 pydantic==2.14.4
 pydantic-settings==2.16.4
 uvicorn[standard]==0.56.0
+
+# JWT verification (P2 component 1). The [crypto] extra pulls in
+# `cryptography`, which is what provides ES256; PyJWT alone cannot verify an
+# asymmetric signature. Left transitive per the policy above.
+#
+# 2.15.x or newer is required, not merely preferred: PyJWKClient gained a
+# cooldown between forced JWKS refetches in that series, which is the
+# mitigation for the unknown-`kid` fetch amplification weakness recorded in
+# SPEC.md section 5. An older PyJWT would reintroduce it.
+pyjwt[crypto]==2.15.1
+
+# HTTP client for the Supabase Data API (P2 component 2). Promoted from
+# requirements-dev.txt, where P1 pinned it for fastapi.testclient; the version
+# is unchanged, so nothing P1 tested moves.
+#
+# No supabase-py, and that is a decision rather than an omission. The SDK and
+# every one of its sub-packages constrain httpx to <0.29, which would drag this
+# pin backwards; it installs realtime, storage3, supabase-functions and
+# supabase-auth for a project that uses none of them (SPEC.md section 4 cuts
+# all four) and pays their import cost on every cold start; and its
+# `auth(token)` assigns Authorization onto the shared client, which with one
+# pooled client is a cross-tenant race. See DECISIONS.md and app/db.py.
+#
+# PostgREST is reached with two headers and a query string, which is small
+# enough to own.
+httpx==0.29.0
