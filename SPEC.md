@@ -1,7 +1,7 @@
 # Job Tracker with AI Copilot — Spec
 
 **Status:** P1 complete — schema and RLS applied, backend skeleton and `/health` deployed live at `https://job-tracker-ai-7bb7.onrender.com`. Scope frozen.
-**Stack:** FastAPI · Supabase (Postgres + Auth) · Gemini Flash Lite · Expo/React Native web · Render
+**Stack:** FastAPI · Supabase (Postgres + Auth) · Gemini Flash Lite · Vite + React (web) · Render
 **Budget:** ~1.5 days, free tiers only.
 
 One actor: a job seeker tracking their own applications. No teams, no sharing, no recruiter views.

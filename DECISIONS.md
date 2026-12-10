@@ -204,3 +204,33 @@ Observed in practice: a second run returns `ERROR: 42P07: relation
 `CREATE TABLE` over `IF NOT EXISTS` — a loud failure meaning the schema is
 already applied, rather than a silent skip that would hide a changed definition.
 Documented in the README so it is not mistaken for a broken setup.
+
+## Expo / React Native Web -> Vite + React
+
+**Decision:** The web client is plain Vite + React, not Expo Web.
+
+**Context:** The assignment is open-theme and mandates no frontend framework.
+Expo Web was the original choice recorded in SPEC.md, not a requirement imposed
+on the project.
+
+**Rationale:** The deliverable is a reviewable URL. Expo Web and Vite both emit
+a static bundle served at one, and the backend contract is framework-agnostic:
+it verifies a Supabase JWT over HTTP and has no opinion about the client. Vite
+had the shorter and more predictable path to a verified deploy, and a smaller
+dependency surface to explain.
+
+**Given up:** The React Native path to native iOS/Android builds. SPEC.md
+section 4 already cut native builds as out of scope, so nothing in scope was
+lost.
+
+**Unchanged:** The backend, the schema, RLS, and the auth model. The client
+still authenticates directly against Supabase Auth and attaches the access
+token as a Bearer token; the backend still verifies it locally and forwards it
+to Postgres.
+
+**Consequence for email confirmation:** The client sets
+`detectSessionInUrl: true` and PKCE, so the signup flow works whether email
+confirmation is enabled or disabled in Supabase. With confirmation enabled, the
+confirmation link returns to the app with a `code` parameter that supabase-js
+exchanges for a session. Both the local dev origin and the deployed origin must
+therefore be listed as redirect URLs in the Supabase dashboard.

@@ -191,3 +191,28 @@ No signup or login, no JWT verification, no protected endpoints, no CRUD, no
 Supabase client, no Gemini integration, no conversation persistence, no
 frontend. `/health` is the only route. Later phases: P2 authentication and CRUD,
 P3 the AI copilot, P4 the Expo frontend.
+
+## Frontend
+
+Vite + React single-page app in `frontend/`. Authentication is Supabase Auth
+directly from the browser; the access token is attached to backend calls as a
+Bearer token. See DECISIONS.md for why this is not Expo.
+
+    cd frontend
+    copy .env.example .env.local   # then fill in your values
+    npm install
+    npm run dev
+
+Environment variables, all public and inlined into the bundle at build time:
+
+| Variable | Purpose |
+|---|---|
+| `VITE_SUPABASE_URL` | Supabase project URL |
+| `VITE_SUPABASE_PUBLISHABLE_KEY` | Publishable key. Public by design; tenancy is enforced by RLS. |
+| `VITE_API_BASE_URL` | Base URL of the FastAPI service |
+
+The Supabase secret / service-role key is used by neither the frontend nor the
+backend, so there is no copy of it to leak.
+
+Because Vite inlines `VITE_*` at build time, these three variables must be set
+in the Render static-site environment *before* the build runs, not at runtime.
