@@ -12,8 +12,9 @@ field, where the same value sent onward would come back as PostgREST's generic
 refusal and surface as our opaque 502.
 """
 
+import json
 from datetime import datetime
-from typing import Annotated, Literal, Optional
+from typing import Annotated, Any, Literal, Optional
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -25,6 +26,8 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+
+from app.ai_schemas import MAX_SOURCE_TEXT_CHARS
 
 # The five values 001_schema.sql permits:
 #   check (status in ('saved','applied','interview','offer','rejected'))
@@ -45,6 +48,25 @@ ROLE_MAX_LENGTH = 200
 LOCATION_MAX_LENGTH = 200
 JOB_URL_MAX_LENGTH = 2000
 NOTES_MAX_LENGTH = 10_000
+
+# The pasted job description, stored on create so extraction is not re-run when
+# an application is reopened.
+#
+# Imported from app/ai_schemas.py rather than restated, so the limit on what we
+# SEND to Gemini and the limit on what we STORE cannot drift apart. If they did,
+# a user could extract a job description successfully and then be refused when
+# saving it -- the same text accepted by one endpoint and rejected by the next.
+SOURCE_TEXT_MAX_LENGTH = MAX_SOURCE_TEXT_CHARS
+
+# `extracted` is a receipt of raw model output, so its SHAPE is deliberately
+# not constrained: the point of a receipt is to record what the model actually
+# returned, including a key we did not expect. Its SIZE must be, because the
+# column is jsonb and the value is client-supplied -- without a bound, a single
+# create could store megabytes on a free tier.
+#
+# Measured against the serialised form rather than the key count, since that is
+# what the database stores and what crosses the network.
+EXTRACTED_MAX_SERIALIZED_LENGTH = 20_000
 
 # Schemes a stored link may use. The Expo frontend renders job_url as a link,
 # so this is an XSS control rather than tidiness: `javascript:` and `data:`
@@ -156,9 +178,15 @@ class ApplicationCreate(BaseModel):
     "clients cannot claim another user's id" guarantee is visible in the API's
     behaviour and not only in the column default.
 
-    It also fences off `source_text` and `extracted`. Those belong to the P3
-    extraction flow; until it exists, accepting them would be an API surface
-    with no reader. P3 extends this model when it needs them.
+    `source_text` and `extracted` are accepted here as of P3, and ONLY here.
+    They are how the extraction flow's output is persisted: /api/ai/extract
+    returns fields for the user to review and saves nothing, and this endpoint
+    is what stores them once the user confirms. That ordering is the whole
+    design -- extraction never writes an application, so a model's reading of a
+    job posting cannot become a stored row without a human saying so.
+
+    Neither field is accepted by ApplicationUpdate or returned by
+    ApplicationOut; see the notes on both.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -190,11 +218,57 @@ class ApplicationCreate(BaseModel):
     notes: Optional[Annotated[str, Field(max_length=NOTES_MAX_LENGTH)]] = None
     status: Optional[ApplicationStatus] = None
 
+    # Not stripped, for the same reason notes is not: this is the user's pasted
+    # text and it is stored verbatim. It is also untrusted third-party content,
+    # which is why it never enters a copilot prompt and is never selected back
+    # out of the table -- see app/prompts.py and ApplicationOut below.
+    source_text: Optional[
+        Annotated[str, Field(max_length=SOURCE_TEXT_MAX_LENGTH)]
+    ] = None
+
+    extracted: Optional[dict[str, Any]] = None
+
     @field_validator("job_url")
     @classmethod
     def validate_job_url(cls, value: Optional[str]) -> Optional[str]:
         """Delegates to the shared validator; see validate_job_url_value."""
         return validate_job_url_value(value)
+
+    @field_validator("extracted")
+    @classmethod
+    def validate_extracted(cls, value: Optional[dict]) -> Optional[dict]:
+        """Bound the receipt's size without constraining its shape.
+
+        The type already requires a JSON object, so this adds the one check the
+        type cannot: that the value does not serialise to something enormous.
+        The column is jsonb and the value is client-supplied, so an unbounded
+        blob here is free storage exhaustion.
+
+        Size is measured on the serialised form because that is what is stored
+        and what crosses the network. Nesting depth is NOT checked: anything
+        that fits inside the size cap is something jsonb handles without
+        trouble, and a depth rule would be a second limit to explain for no
+        additional protection.
+
+        json.dumps can still raise for a value that is a dict but holds
+        something unserialisable; that is re-raised as a plain ValueError so
+        Pydantic renders it as an ordinary 422 rather than letting a TypeError
+        escape the validator.
+        """
+        if value is None:
+            return None
+
+        try:
+            serialised = json.dumps(value, separators=(",", ":"))
+        except (TypeError, ValueError):
+            raise ValueError("must be a JSON object of serialisable values") from None
+
+        if len(serialised) > EXTRACTED_MAX_SERIALIZED_LENGTH:
+            raise ValueError(
+                "must serialise to at most "
+                f"{EXTRACTED_MAX_SERIALIZED_LENGTH} characters"
+            )
+        return value
 
     def to_insert_payload(self) -> dict:
         """The JSON body for the PostgREST insert.
@@ -247,7 +321,11 @@ class ApplicationUpdate(BaseModel):
     answered with 200 as though the caller's request had been honoured.
     `id`, `created_at`, `updated_at`, `source_text` and `extracted` are
     refused on the same grounds -- the first three are server-managed, and the
-    last two belong to the P3 extraction flow that does not exist yet.
+    last two are create-only. P3 added them to ApplicationCreate and
+    deliberately not here: the receipt records what was extracted when the row
+    was made, so letting a PATCH rewrite it would make it a receipt for
+    nothing. Re-pasting a different job description means a new application,
+    not an edit to this one's provenance.
     """
 
     model_config = ConfigDict(extra="forbid")

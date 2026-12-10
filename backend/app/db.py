@@ -198,6 +198,108 @@ class SupabaseContext:
     user_id: UUID
     token: str = field(repr=False)
 
+    def _send(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json: Any | None = None,
+        prefer: str | None = None,
+    ) -> httpx.Response:
+        """Make one PostgREST request as this caller and return the raw response.
+
+        Extracted from `request` so that `count` below can read a response
+        HEADER, which `request` cannot expose without changing its return
+        contract and every existing caller with it. Nothing else moved: the
+        header assembly, the single outbound call and the exception handling are
+        the ones `request` has always used, and `request` now calls this and
+        parses the result exactly as before.
+
+        The caller's token is attached here, as an argument to this single
+        call. httpx merges per-request headers into the outbound request
+        without writing them back to the client, so the shared client is
+        unchanged by this and the next caller's request is unaffected.
+
+        Raises SupabaseRestError(None) and nothing else on a transport failure.
+        No httpx exception escapes, because httpx attaches the originating
+        request -- headers included -- to its exceptions, and an unhandled one
+        would put the bearer token into a traceback. `from None` suppresses the
+        chain that would carry that request object along with it.
+
+        A non-success STATUS is not raised here: `request` and `count` need to
+        read the body and the headers of a failed response respectively, so
+        each interprets the status itself.
+        """
+        headers = {"Authorization": f"Bearer {self.token}"}
+        if prefer is not None:
+            headers["Prefer"] = prefer
+
+        try:
+            return get_http_client().request(
+                method,
+                path,
+                params=params,
+                json=json,
+                headers=headers,
+            )
+        except httpx.HTTPError:
+            # Covers connect failures, timeouts, pool exhaustion and protocol
+            # errors alike. They are indistinguishable to a caller -- in every
+            # case we have no answer from the database -- so they collapse to
+            # one outcome rather than a taxonomy nobody can act on.
+            raise SupabaseRestError(None) from None
+
+    def count(
+        self,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+    ) -> int:
+        """Count the rows matching `params` without transferring them.
+
+        Added for P3's per-user daily ask limit, which is enforced by counting
+        rows rather than by a counter column: there is no counter to race on,
+        and the same rows are the audit trail.
+
+        The count arrives in PostgREST's `Content-Range` response header, which
+        is why this cannot be built on `request` -- that returns the parsed body
+        and discards the response, headers included. The same gap is noted at
+        delete_application in routers/applications.py, which has to infer an
+        affected-row count from a returned representation for want of this.
+
+        `limit=1` rather than a `Range: 0-0` header, so this uses only the
+        arguments `_send` already takes and adds no header plumbing: the count
+        is of everything the filter matches regardless, and the limit only
+        bounds what comes back with it. `select=id` keeps that one row as small
+        as the table allows.
+
+        No tenancy filter, here or in `params` from any caller: row-level
+        security scopes the count to the caller through the forwarded token,
+        exactly as it scopes every other read in this module.
+
+        Raises SupabaseRestError, like everything else here, so `http_error_for`
+        and existing handling apply unchanged. A count that cannot be read is
+        reported with the code "NOCOUNT" -- deliberately an error rather than a
+        zero, because a quota that reads a broken count as "nothing used yet"
+        hands out an unlimited allowance.
+        """
+        query: dict[str, Any] = dict(params or {})
+        query["select"] = "id"
+        query["limit"] = "1"
+
+        response = self._send("GET", path, params=query, prefer=COUNT_PREFER)
+
+        if not response.is_success:
+            raise SupabaseRestError(
+                response.status_code, _postgrest_code(response)
+            ) from None
+
+        total = _content_range_total(response.headers.get("Content-Range"))
+        if total is None:
+            raise SupabaseRestError(response.status_code, "NOCOUNT")
+        return total
+
     def request(
         self,
         method: str,
@@ -229,24 +331,9 @@ class SupabaseContext:
         suppresses the exception chain that would carry that request object
         along with it.
         """
-        headers = {"Authorization": f"Bearer {self.token}"}
-        if prefer is not None:
-            headers["Prefer"] = prefer
-
-        try:
-            response = get_http_client().request(
-                method,
-                path,
-                params=params,
-                json=json,
-                headers=headers,
-            )
-        except httpx.HTTPError:
-            # Covers connect failures, timeouts, pool exhaustion and protocol
-            # errors alike. They are indistinguishable to a caller -- in every
-            # case we have no answer from the database -- so they collapse to
-            # one outcome rather than a taxonomy nobody can act on.
-            raise SupabaseRestError(None) from None
+        response = self._send(
+            method, path, params=params, json=json, prefer=prefer
+        )
 
         if response.is_success:
             if not response.content:
@@ -272,6 +359,43 @@ class SupabaseContext:
 # immediately before a trailing newline, so "42501\n" would pass an anchored
 # pattern. fullmatch has no such edge, which is the point of choosing it here.
 _POSTGREST_CODE_PATTERN = re.compile(r"[A-Z0-9]{1,16}")
+
+# The Prefer value that makes PostgREST compute a row count and return it in
+# Content-Range. `count=exact` rather than `planned` or `estimated`: those two
+# answer with the planner's guess, and a quota cannot be enforced on a guess.
+COUNT_PREFER = "count=exact"
+
+# Content-Range as PostgREST sends it for a counted request: "0-0/7" when rows
+# matched, "*/0" when none did. The total is the only part read.
+#
+# A total of "*" means the count was NOT computed -- which is what `planned` or
+# `estimated` can answer with, and what an upstream that ignored the Prefer
+# header would send. The pattern requires digits there, so that case falls
+# through to None and becomes an error rather than a number.
+#
+# re.fullmatch for the same reason as the code pattern above: `$` would also
+# match before a trailing newline.
+_CONTENT_RANGE_PATTERN = re.compile(r"(?:\*|\d+-\d+)/(\d+)")
+
+
+def _content_range_total(header: str | None) -> int | None:
+    """Extract the total from a Content-Range header, or None if unusable.
+
+    Like `_postgrest_code`, this is UNTRUSTED input arriving over the network
+    from a service we do not run, so it is matched against a bounded format
+    rather than split on "/" and passed to int(). Returns None for an absent
+    header, an uncomputed total, or anything that is not the documented shape --
+    a gateway error page, for instance, which is not PostgREST speaking at all.
+
+    None rather than a raise so the single caller decides what an unreadable
+    count means; it raises.
+    """
+    if not header:
+        return None
+    match = _CONTENT_RANGE_PATTERN.fullmatch(header.strip())
+    if match is None:
+        return None
+    return int(match.group(1))
 
 
 def _postgrest_code(response: httpx.Response) -> str | None:

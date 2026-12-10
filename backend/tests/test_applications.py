@@ -254,8 +254,6 @@ def test_invalid_status_is_422_with_no_outbound_request(
     "extra",
     [
         {"user_id": str(uuid4())},      # the one that matters
-        {"source_text": "pasted JD"},   # belongs to P3
-        {"extracted": {"company": "x"}},
         {"id": str(uuid4())},           # server-assigned
         {"created_at": "2020-01-01T00:00:00+00:00"},
         {"updated_at": "2020-01-01T00:00:00+00:00"},
@@ -264,6 +262,12 @@ def test_invalid_status_is_422_with_no_outbound_request(
 )
 def test_unknown_fields_are_rejected_not_ignored(supabase_stub, make_token, extra):
     """extra="forbid", so an unknown key is a 422.
+
+    `source_text` and `extracted` were in this list until P3 component 4, which
+    added them to ApplicationCreate -- they are how a confirmed extraction is
+    persisted, so they are no longer unknown keys. Their acceptance is pinned in
+    tests/test_application_ai_fields.py, and ApplicationUpdate still refuses
+    both. Every case left here is a key that must never be accepted.
 
     Pydantic's default would discard it silently and return 201, telling the
     caller their request succeeded when the part they cared about was dropped.
